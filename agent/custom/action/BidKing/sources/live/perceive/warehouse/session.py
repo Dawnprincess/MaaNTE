@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""已保存会话的感知与预览生成（实时定盘/离线 QA 共用）。
+"""已保存会话的感知、跨轮状态与预览生成（实时定盘/离线 QA 共用）。
 
 输入是 `events.jsonl` + `frames/`，输出是 `<session>/preview/` 下的合并图、
-块状态调试图和 blocks JSON。纯 cv2/numpy，不依赖 MaaFramework，也不改会话原始数据。
+块状态调试图、状态预览和 blocks JSON；0b1b3 起还会按 r1..rn 顺序跑
+`WarehouseTracker`，覆盖写 `<session>/warehouse.jsonl`。
 
-实时流程里由定盘动作（capture_settlement）在结算帧落盘后自动调用；
-离线调试由 `tools/perceive_session.py` 调用同一函数。
+纯 cv2/numpy，不依赖 MaaFramework，也不改会话原始帧。结算帧只用于
+`generate_session_previews` 的 QA，不进入跨轮仓库状态。
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Optional, Sequence
 import cv2
 
 try:  # 实机：custom.action.BidKing.sources.live.perceive.warehouse
+    from .....core.contracts import WarehouseState
     from .....core.geometry import (
         SETTLEMENT_SCROLLBAR_TRACK,
         SETTLEMENT_THUMB_TOP,
@@ -27,7 +29,9 @@ try:  # 实机：custom.action.BidKing.sources.live.perceive.warehouse
         WAREHOUSE_THUMB_TOP,
         WAREHOUSE_VIEW,
     )
+    from .....core.session import write_warehouse_states
 except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
+    from core.contracts import WarehouseState
     from core.geometry import (
         SETTLEMENT_SCROLLBAR_TRACK,
         SETTLEMENT_THUMB_TOP,
@@ -36,6 +40,7 @@ except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
         WAREHOUSE_THUMB_TOP,
         WAREHOUSE_VIEW,
     )
+    from core.session import write_warehouse_states
 
 from .blocks import detect_blocks
 from .frames import (
@@ -45,7 +50,14 @@ from .frames import (
     load_page_frames,
     page_coverage,
 )
-from .preview import render_blocks_preview, render_preview, save_preview
+from .preview import (
+    render_blocks_preview,
+    render_preview,
+    render_state_preview,
+    save_preview,
+)
+from .round import RoundPerception, perceive_round
+from .tracking import WarehouseTracker
 
 _ROUND_RE = re.compile(r"r(\d+)_warehouse")
 
@@ -61,6 +73,17 @@ class PreviewResult:
     block_path: Optional[Path] = None
     json_path: Optional[Path] = None
     block_stats: Optional[dict] = None
+
+
+@dataclass
+class TrackedRound:
+    """一轮仓库跟踪结果：原始感知 + 融合状态 + 状态预览。"""
+
+    label: str
+    round_no: Optional[int]
+    state: WarehouseState
+    perception: RoundPerception
+    preview_path: Optional[Path] = None
 
 
 def _round_of(event: dict) -> Optional[int]:
@@ -98,6 +121,114 @@ def _resize(image, scale: float):
         ),
         interpolation=cv2.INTER_AREA,
     )
+
+
+def _warehouse_events(session_dir: Path) -> list[tuple[Optional[int], dict]]:
+    """按回合顺序取 r{n}_warehouse 事件；结算帧永远不进入仓库状态。"""
+    events = [
+        event
+        for event in load_events(session_dir)
+        if str(event.get("tag", "")).endswith("_warehouse")
+    ]
+    ordered: list[tuple[Optional[int], int, dict]] = []
+    for index, event in enumerate(events):
+        ordered.append((_round_of(event), index, event))
+    ordered.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1]))
+    return [(round_no, event) for round_no, _index, event in ordered]
+
+
+def _perceive_for(
+    pages: Sequence[Optional[object]],
+    page_offsets: Sequence[float] | None,
+) -> RoundPerception:
+    if page_offsets is None:
+        return perceive_round(pages)
+    offsets = [float(value) for value in page_offsets]
+    canvas = build_canvas(pages, view=WAREHOUSE_VIEW, page_offsets=offsets)
+    return RoundPerception(
+        pages=list(pages),
+        offsets=offsets,
+        canvas=canvas,
+        detection=detect_blocks(canvas),
+    )
+
+
+def iter_tracked_rounds(
+    session_dir: Path | str,
+    page_offsets: Sequence[float] | None = None,
+) -> list[TrackedRound]:
+    """按 r1..rn 顺序跑同一个 tracker，返回每轮状态。
+
+    只处理 `r{n}_warehouse`；缺失帧仍会产生一轮状态（prior 保持），
+    并在 events 里记 `missing_frames`。
+    """
+    session_dir = Path(session_dir)
+    if not session_dir.is_dir():
+        return []
+
+    tracker = WarehouseTracker()
+    rounds: list[TrackedRound] = []
+    for round_no, event in _warehouse_events(session_dir):
+        label = _label_of(event) or "r_unknown"
+        pages = load_page_frames(session_dir, event)
+        perception = _perceive_for(pages, page_offsets)
+        state = tracker.update(perception, round_no)
+        if not any(page is not None for page in pages):
+            state.events.append({"kind": "missing_frames", "round": round_no})
+        rounds.append(
+            TrackedRound(
+                label=label,
+                round_no=round_no,
+                state=state,
+                perception=perception,
+            )
+        )
+    return rounds
+
+
+def track_session(
+    session_dir: Path | str,
+    page_offsets: Sequence[float] | None = None,
+) -> list[TrackedRound]:
+    """对已保存会话重跑跨轮仓库跟踪（不写文件）。"""
+    return iter_tracked_rounds(session_dir, page_offsets=page_offsets)
+
+
+def generate_warehouse_states(
+    session_dir: Path | str,
+    preview_dir: Path | str | None = None,
+    scale: float = 1.0,
+    page_offsets: Sequence[float] | None = None,
+    write: bool = True,
+) -> list[TrackedRound]:
+    """离线生成跨轮状态、状态预览与 warehouse.jsonl（覆盖写）。
+
+    失败不抛异常；返回已处理的回合。结算帧不参与。
+    """
+    session_dir = Path(session_dir)
+    rounds = iter_tracked_rounds(session_dir, page_offsets=page_offsets)
+    if not rounds:
+        return []
+
+    preview_dir = (
+        Path(preview_dir) if preview_dir is not None else session_dir / "preview"
+    )
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    for tracked in rounds:
+        image = _resize(
+            render_state_preview(tracked.perception.canvas, tracked.state),
+            scale,
+        )
+        path = preview_dir / f"{tracked.label}_state.png"
+        if save_preview(path, image):
+            tracked.preview_path = path
+
+    if write:
+        write_warehouse_states(
+            session_dir, [tracked.state for tracked in rounds]
+        )
+    return rounds
 
 
 def generate_session_previews(
@@ -195,4 +326,11 @@ def generate_session_previews(
     return results
 
 
-__all__ = ["PreviewResult", "generate_session_previews"]
+__all__ = [
+    "PreviewResult",
+    "TrackedRound",
+    "generate_session_previews",
+    "iter_tracked_rounds",
+    "track_session",
+    "generate_warehouse_states",
+]

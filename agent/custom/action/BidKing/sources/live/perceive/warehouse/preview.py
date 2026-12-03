@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 try:  # 实机：custom.action.BidKing.sources.live.perceive.warehouse
+    from .....core.contracts import WarehouseState
     from .....core.geometry import (
         COLS,
         PAGE_OFFSETS,
@@ -19,6 +20,7 @@ try:  # 实机：custom.action.BidKing.sources.live.perceive.warehouse
         merge_row_ranges,
     )
 except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
+    from core.contracts import WarehouseState
     from core.geometry import (
         COLS,
         PAGE_OFFSETS,
@@ -217,6 +219,142 @@ def render_blocks_preview(
     return out
 
 
+_TENTATIVE_COLOR = (120, 200, 255)
+_HINT_COLOR = (255, 0, 255)
+_UNRESOLVED_COLOR = (255, 0, 180)
+
+
+def render_state_preview(
+    canvas: np.ndarray,
+    state: WarehouseState,
+    page_offsets: Sequence[float] | None = None,
+) -> np.ndarray:
+    """把跨轮融合后的 WarehouseState 画到合并画布上（0b1b3 QA 用）。
+
+    confirmed item 用实线 2px；tentative 用 1px 虚线感（细线 + ? 标记）；
+    pending hint 画圆圈；unresolved 区域画洋红细框。
+    """
+    out = canvas.copy()
+    height, width = out.shape[:2]
+    cell_w = width / COLS
+    cell_h = height / ROWS
+
+    for col in range(COLS + 1):
+        x = min(width - 1, round(col * cell_w))
+        cv2.line(out, (x, 0), (x, height - 1), (32, 48, 32), 1)
+    for row in range(ROWS + 1):
+        y = min(height - 1, round(row * cell_h))
+        cv2.line(out, (0, y), (width - 1, y), (32, 48, 32), 1)
+
+    # 页合并缝（青色）只作定位参考，不是格子边界。
+    for row in PAGE_BOUNDARY_ROWS:
+        y = min(height - 1, round(row * cell_h))
+        cv2.line(out, (0, y), (width - 1, y), (200, 200, 0), 1)
+
+    for item in state.items:
+        r0, c0, r1, c1 = item.bbox
+        x0 = round(c0 * cell_w)
+        y0 = round(r0 * cell_h)
+        x1 = round((c1 + 1) * cell_w) - 1
+        y1 = round((r1 + 1) * cell_h) - 1
+        color = _STATE_COLORS.get(item.state, (255, 255, 255))
+        if not item.confirmed:
+            color = _TENTATIVE_COLOR
+        thickness = 2 if item.confirmed else 1
+        cv2.rectangle(out, (x0, y0), (x1, y1), color, thickness)
+
+        quality = _QUALITY_ABBR.get(item.quality, item.quality or "-")
+        mark = "" if item.confirmed else "?"
+        label = (
+            f"{item.item_id}{mark}:{_STATE_ABBR.get(item.state, item.state)} "
+            f"{quality}"
+        )
+        if item.flags:
+            label += " " + ",".join(item.flags)
+        text_y = min(height - 4, max(11, y0 + 11))
+        cv2.putText(
+            out,
+            label,
+            (x0 + 2, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.32,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            label,
+            (x0 + 2, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.32,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    for hint in state.quality_hints:
+        col, row = hint.pos
+        cx = round((col + 0.5) * cell_w)
+        cy = round((row + 0.5) * cell_h)
+        cv2.circle(out, (cx, cy), 7, _HINT_COLOR, 2)
+        label = f"h{_QUALITY_ABBR.get(hint.quality, hint.quality)}"
+        cv2.putText(
+            out,
+            label,
+            (cx - 8, cy - 9),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            label,
+            (cx - 8, cy - 9),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            _HINT_COLOR,
+            1,
+            cv2.LINE_AA,
+        )
+
+    for entry in state.unresolved:
+        bbox = entry.get("bbox")
+        if not bbox:
+            continue
+        r0, c0, r1, c1 = [int(value) for value in bbox]
+        x0 = round(c0 * cell_w)
+        y0 = round(r0 * cell_h)
+        x1 = round((c1 + 1) * cell_w) - 1
+        y1 = round((r1 + 1) * cell_h) - 1
+        cv2.rectangle(out, (x0, y0), (x1, y1), _UNRESOLVED_COLOR, 1)
+        label = f"unres:{entry.get('reason', '-')}"
+        cv2.putText(
+            out,
+            label,
+            (x0 + 2, min(height - 4, max(11, y1 - 3))),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.30,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            label,
+            (x0 + 2, min(height - 4, max(11, y1 - 3))),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.30,
+            _UNRESOLVED_COLOR,
+            1,
+            cv2.LINE_AA,
+        )
+
+    return out
+
+
 def save_preview(path: Path | str, image: np.ndarray) -> bool:
     """保存预览 PNG；失败返回 False。"""
     try:
@@ -227,4 +365,9 @@ def save_preview(path: Path | str, image: np.ndarray) -> bool:
         return False
 
 
-__all__ = ["render_preview", "render_blocks_preview", "save_preview"]
+__all__ = [
+    "render_preview",
+    "render_blocks_preview",
+    "render_state_preview",
+    "save_preview",
+]

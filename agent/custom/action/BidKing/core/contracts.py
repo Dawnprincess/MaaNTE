@@ -125,18 +125,272 @@ class Observation:
         )
 
 
+# ---- 仓库状态（0b1b3）----
+# 与 Observation 的 SCHEMA_VERSION 分开：仓库状态是派生解释，不是原始观测。
+WAREHOUSE_SCHEMA_VERSION = 1
+WAREHOUSE_TRACKING_VERSION = "0b1b3.1"
+
+# 仓库格子状态码（WarehouseState.cells 的取值）
+CELL_UNKNOWN = "unknown"
+CELL_SILHOUETTE = "silhouette"
+CELL_QUALITY_HINT = "quality_hint"
+CELL_QUALITY_SILHOUETTE = "quality_silhouette"
+CELL_ITEM = "item"
+
+
+@dataclass
+class PageRef:
+    """一页仓库帧在合并时的来源信息。"""
+
+    page: int
+    offset: float = 0.0  # 实际滚动到的绝对行（可为小数）
+    rows: tuple[int, int] = (0, 0)  # 该页覆盖的绝对行 [start, end)
+    frames: list[str] = dc_field(default_factory=list)
+    extra: dict[str, Any] = dc_field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        payload = {
+            "page": self.page,
+            "offset": round(float(self.offset), 3),
+            "rows": list(self.rows),
+            "frames": list(self.frames),
+        }
+        payload.update(self.extra)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "PageRef":
+        known = {"page", "offset", "rows", "frames"}
+        rows = raw.get("rows") or (0, 0)
+        return cls(
+            page=int(raw.get("page", 0)),
+            offset=float(raw.get("offset", 0.0) or 0.0),
+            rows=(int(rows[0]), int(rows[1])),
+            frames=[str(f) for f in raw.get("frames") or []],
+            extra={k: v for k, v in raw.items() if k not in known},
+        )
+
+
+@dataclass
+class QualityHint:
+    """品质提示：品质已知、形状未知。
+
+    `pos` 是 (列, 行)。一个 hint 只说明这一格属于某件物品；
+    它不能当作 1×1 物品。`ambiguous_1x1` 表示连"这一格是否有形状"
+    都处于流光灰区，等待后续证据。
+    """
+
+    pos: tuple[int, int]
+    quality: str
+    ambiguous_1x1: bool = False
+    first_round: Optional[int] = None
+    last_round: Optional[int] = None
+    flags: list[str] = dc_field(default_factory=list)
+    extra: dict[str, Any] = dc_field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        payload = {
+            "pos": list(self.pos),
+            "quality": self.quality,
+            "ambiguous_1x1": self.ambiguous_1x1,
+            "first_round": self.first_round,
+            "last_round": self.last_round,
+            "flags": list(self.flags),
+        }
+        payload.update(self.extra)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "QualityHint":
+        known = {
+            "pos",
+            "quality",
+            "ambiguous_1x1",
+            "first_round",
+            "last_round",
+            "flags",
+        }
+        pos = raw.get("pos") or (0, 0)
+        return cls(
+            pos=(int(pos[0]), int(pos[1])),
+            quality=str(raw.get("quality") or ""),
+            ambiguous_1x1=bool(raw.get("ambiguous_1x1", False)),
+            first_round=_opt_int(raw.get("first_round")),
+            last_round=_opt_int(raw.get("last_round")),
+            flags=[str(f) for f in raw.get("flags") or []],
+            extra={k: v for k, v in raw.items() if k not in known},
+        )
+
+
+@dataclass
+class KnownItem:
+    """跨轮累计的已知物品（形状/位置/品质/是否揭示到具体物品）。
+
+    `confirmed` 表示形状经过可靠证据确认；confirmed 的 pos/shape 整局不变。
+    tentative 可以被后续可靠证据修正。`state` 只增不减：
+    silhouette -> quality_silhouette -> item。
+    """
+
+    item_id: str
+    pos: tuple[int, int]  # (列, 行)
+    shape: tuple[int, int]  # (列数, 行数)
+    state: str = CELL_SILHOUETTE
+    quality: Optional[str] = None
+    confirmed: bool = False
+    first_round: Optional[int] = None
+    last_round: Optional[int] = None
+    flags: list[str] = dc_field(default_factory=list)
+    extra: dict[str, Any] = dc_field(default_factory=dict)
+
+    @property
+    def bbox(self) -> tuple[int, int, int, int]:
+        """(r0, c0, r1, c1)，闭区间。"""
+        c0, r0 = self.pos
+        cols, rows = self.shape
+        return r0, c0, r0 + rows - 1, c0 + cols - 1
+
+    def to_dict(self) -> dict:
+        payload = {
+            "id": self.item_id,
+            "pos": list(self.pos),
+            "shape": list(self.shape),
+            "state": self.state,
+            "quality": self.quality,
+            "confirmed": self.confirmed,
+            "first_round": self.first_round,
+            "last_round": self.last_round,
+            "flags": list(self.flags),
+        }
+        payload.update(self.extra)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "KnownItem":
+        known = {
+            "id",
+            "pos",
+            "shape",
+            "state",
+            "quality",
+            "confirmed",
+            "first_round",
+            "last_round",
+            "flags",
+        }
+        pos = raw.get("pos") or (0, 0)
+        shape = raw.get("shape") or (1, 1)
+        return cls(
+            item_id=str(raw.get("id") or ""),
+            pos=(int(pos[0]), int(pos[1])),
+            shape=(int(shape[0]), int(shape[1])),
+            state=str(raw.get("state") or CELL_SILHOUETTE),
+            quality=raw.get("quality"),
+            confirmed=bool(raw.get("confirmed", False)),
+            first_round=_opt_int(raw.get("first_round")),
+            last_round=_opt_int(raw.get("last_round")),
+            flags=[str(f) for f in raw.get("flags") or []],
+            extra={k: v for k, v in raw.items() if k not in known},
+        )
+
+
+@dataclass
+class WarehouseState:
+    """一轮观察窗口结束时的仓库累计状态（不是原始单轮检测）。
+
+    `cells` 是 10×25 的状态码矩阵；`items` 与 `quality_hints` 是同一份
+    信息的结构化视图。`events`/`unresolved` 只描述本轮融合过程。
+    """
+
+    round: Optional[int] = None
+    schema_version: int = WAREHOUSE_SCHEMA_VERSION
+    cols: int = 10
+    rows: int = 25
+    cells: list[list[str]] = dc_field(
+        default_factory=lambda: [[CELL_UNKNOWN] * 10 for _ in range(25)]
+    )
+    items: list[KnownItem] = dc_field(default_factory=list)
+    quality_hints: list[QualityHint] = dc_field(default_factory=list)
+    pages: list[PageRef] = dc_field(default_factory=list)
+    events: list[dict[str, Any]] = dc_field(default_factory=list)
+    unresolved: list[dict[str, Any]] = dc_field(default_factory=list)
+    perception_version: str = ""
+    tracking_version: str = WAREHOUSE_TRACKING_VERSION
+    extra: dict[str, Any] = dc_field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        payload = {
+            "round": self.round,
+            "schema_version": self.schema_version,
+            "cols": self.cols,
+            "rows": self.rows,
+            "cells": [list(row) for row in self.cells],
+            "items": [item.to_dict() for item in self.items],
+            "quality_hints": [hint.to_dict() for hint in self.quality_hints],
+            "pages": [page.to_dict() for page in self.pages],
+            "events": [dict(event) for event in self.events],
+            "unresolved": [dict(entry) for entry in self.unresolved],
+            "perception_version": self.perception_version,
+            "tracking_version": self.tracking_version,
+        }
+        payload.update(self.extra)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "WarehouseState":
+        known = {
+            "round",
+            "schema_version",
+            "cols",
+            "rows",
+            "cells",
+            "items",
+            "quality_hints",
+            "pages",
+            "events",
+            "unresolved",
+            "perception_version",
+            "tracking_version",
+        }
+        cols = int(raw.get("cols", 10))
+        rows = int(raw.get("rows", 25))
+        cells_raw = raw.get("cells")
+        if cells_raw:
+            cells = [[str(value) for value in row] for row in cells_raw]
+        else:
+            cells = [[CELL_UNKNOWN] * cols for _ in range(rows)]
+        return cls(
+            round=_opt_int(raw.get("round")),
+            schema_version=int(raw.get("schema_version", WAREHOUSE_SCHEMA_VERSION)),
+            cols=cols,
+            rows=rows,
+            cells=cells,
+            items=[KnownItem.from_dict(item) for item in raw.get("items") or []],
+            quality_hints=[
+                QualityHint.from_dict(hint) for hint in raw.get("quality_hints") or []
+            ],
+            pages=[PageRef.from_dict(page) for page in raw.get("pages") or []],
+            events=[dict(event) for event in raw.get("events") or []],
+            unresolved=[dict(entry) for entry in raw.get("unresolved") or []],
+            perception_version=str(raw.get("perception_version") or ""),
+            tracking_version=str(
+                raw.get("tracking_version") or WAREHOUSE_TRACKING_VERSION
+            ),
+            extra={k: v for k, v in raw.items() if k not in known},
+        )
+
+
 @dataclass
 class DecisionContext:
-    """一次决策的输入：界面观测 + 感知结果。
+    """一次决策的输入：界面观测 + 仓库累计状态。
 
-    `observation` 保持稳定的界面/揭示契约；`warehouse` 承载观察窗口里
-    由感知层产出的仓库状态（0b1b3 起为 WarehouseState；当前先放
-    RoundPerception/None）。以后新增的 value_belief、对手模型等也放在这里，
-    避免把感知细节塞进 Observation。
+    `observation` 保持稳定的界面/揭示契约；`warehouse` 承载跨轮融合后的
+    `WarehouseState`（0b1b3 起）。原始单轮感知（RoundPerception）留在
+    live 层，不作为核心契约；后续估值器消费 `warehouse`，策略再消费估值结果
+    （value_belief 等以后新增的字段也放在这里）。
     """
 
     observation: Observation
-    warehouse: Any = None
+    warehouse: Optional[WarehouseState] = None
     extra: dict[str, Any] = dc_field(default_factory=dict)
 
 

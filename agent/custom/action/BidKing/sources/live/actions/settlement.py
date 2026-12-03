@@ -25,7 +25,10 @@ from ..layout import (
     SETTLEMENT_THUMB_TOP,
     SETTLEMENT_VIEW,
 )
-from ..perceive.warehouse.session import generate_session_previews
+from ..perceive.warehouse.session import (
+    generate_session_previews,
+    generate_warehouse_states,
+)
 
 # 结算画面稳定的判定参数
 SETTLE_TIME = 0.3
@@ -97,6 +100,15 @@ class CaptureSettlement(CustomAction):
             len(results),
             time.time() - started,
             session_dir / "preview",
+        )
+
+        # 用已保存帧离线重算整局仓库状态，覆盖实时追加的 warehouse.jsonl；
+        # 这样即使实时写入失败，会话产物也是完整的。结算帧不参与。
+        tracked = generate_warehouse_states(session_dir, write=True)
+        logger.info(
+            "🧭 定盘仓库状态已重算 %d 轮（%.1fs）",
+            len(tracked),
+            time.time() - started,
         )
 
 

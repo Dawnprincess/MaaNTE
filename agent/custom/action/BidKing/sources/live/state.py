@@ -17,6 +17,14 @@ from typing import Optional
 
 from utils.logger import logger
 
+try:  # 实机：custom.action.BidKing.sources.live.state
+    from ...core.contracts import WarehouseState
+except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
+    from core.contracts import WarehouseState
+
+from .perceive.warehouse.round import RoundPerception
+from .perceive.warehouse.tracking import WarehouseTracker
+
 
 @dataclass(frozen=True)
 class PendingBid:
@@ -29,6 +37,7 @@ class PendingBid:
 # 模块级变量，自某个文件调用import state后，就始终存在，直到进程退出销毁
 _pending: Optional[PendingBid] = None
 _last_bid: Optional[int] = None
+_tracker: Optional[WarehouseTracker] = None
 
 
 def set_pending(bid: PendingBid) -> None:
@@ -61,8 +70,28 @@ def last_bid() -> Optional[int]:
     return _last_bid
 
 
+def update_warehouse(
+    perception: RoundPerception, round_no: Optional[int] = None
+) -> WarehouseState:
+    """把本轮仓库感知交给会话级 tracker，返回累计状态。"""
+    global _tracker
+    if _tracker is None:
+        _tracker = WarehouseTracker()
+    return _tracker.update(perception, round_no)
+
+
+def warehouse_state() -> Optional[WarehouseState]:
+    """最近一轮的仓库状态；感知/跟踪失败时作为兜底。"""
+    return _tracker.last_state if _tracker is not None else None
+
+
+def last_warehouse_round() -> Optional[int]:
+    return _tracker.last_round if _tracker is not None else None
+
+
 def reset() -> None:
-    """整局重置（任务入口调用）"""
-    global _pending, _last_bid
+    """整局重置（任务入口/新一局调用）"""
+    global _pending, _last_bid, _tracker
     _pending = None
     _last_bid = None
+    _tracker = None
