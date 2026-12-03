@@ -32,7 +32,7 @@ from .palette import (
     classify_bgr,
 )
 
-PERCEPTION_VERSION = "0b1b2.2"
+PERCEPTION_VERSION = "0b1b2.3"
 
 # 页合并切换行（第 10、18 行）；这些行两侧的接缝单独标记。
 PAGE_BOUNDARY_ROWS = tuple(
@@ -58,9 +58,10 @@ EDGE_ALIGN_PX = 3
 # 真实块接缝的剖面是“填充-亮描边-窄暗谷-亮描边-填充”。
 # 带图标的 item 块内部也可能出现亮脊/暗谷（图标高光、阴影），
 # 但通常不是“格子边界中心附近有一条相对两侧填充更暗的窄暗谷”。
-# 因此对非页边界加一个中心暗谷否决：中心 ±1px 的最小值必须比两侧
-# 填充的较小值暗至少 EDGE_CENTER_DARK_MIN；否则只合并、不拆分，
-# 并给块记 ambiguous_internal_seam，交给跨轮 prior/QA 复核。
+# 因此对候选接缝加一个中心暗谷否决：中心 ±1px 的最小值必须比两侧
+# 填充的较小值暗至少 EDGE_CENTER_DARK_MIN；否则只合并、不拆分。
+# 页边界同样适用：页缝拼接/艺术图可能形成亮脊，但中心不暗时不应硬拆；
+# 跨缝块由 ambiguous_page 标记，交给 prior/QA 复核。
 # 实测：白罐 2×2、猫 1×5、鸡尾酒/水晶/浑天仪内部的误分割，
 # 中心深度为负或 0~5；真实接缝通常 >20。
 EDGE_CENTER_HALF = 1
@@ -396,23 +397,26 @@ def _score_edge(
 
     # 中心暗谷否决：真实接缝的中心应有比两侧填充更暗的窄谷；
     # 图标内部的亮/暗结构通常在中心是亮的，或暗在窗口边缘。
+    # 页边界同样适用：页缝拼接可能形成亮脊，但中心不暗时不应硬拆。
     center_lo = max(0, offset - EDGE_CENTER_HALF)
     center_hi = min(len(profile), offset + EDGE_CENTER_HALF + 1)
     center_slice = profile[center_lo:center_hi]
     center_min = float(np.min(center_slice)) if center_slice.size else 0.0
     center_depth = float(min(left, right) - center_min)
-    vetoed = bool(
-        not page_boundary
-        and candidate
-        and center_depth < EDGE_CENTER_DARK_MIN
-    )
+    vetoed = bool(candidate and center_depth < EDGE_CENTER_DARK_MIN)
 
-    # 最终边界判定：页边界保留原来的特殊处理；非页边界先过中心暗谷否决。
-    boundary = bool(candidate and (page_boundary or not vetoed))
-    # 针对页边界的情况（拼接的页可能会有暗缝，需要特殊处理，）
+    # 最终边界判定：候选接缝还必须通过中心暗谷否决。
+    boundary = bool(candidate and not vetoed)
     if page_boundary:
-        # 拼接缝本身可能是一条暗线；这里只把“弱亮脊”当作灰区。
-        ambiguous = bool(not boundary and ridge_height >= 12 and ridge_cov >= 0.5)
+        # 页缝拼接本身也可能产生亮脊；被否决时记灰区，跨缝块由
+        # ambiguous_page 标记。
+        ambiguous = bool(
+            not boundary
+            and (
+                vetoed
+                or (ridge_height >= 12 and ridge_cov >= 0.5)
+            )
+        )
     else:
         ambiguous = bool(
             (not boundary and score >= EDGE_AMBIGUOUS_SCORE) or vetoed
@@ -938,12 +942,20 @@ def detect_blocks(canvas: np.ndarray) -> BlockDetection:
         for cell_row, cell_col in cells_set:
             if (cell_row, cell_col + 1) in cells_set:
                 seam_edge = v_edges.get((cell_row, cell_col))
-                if seam_edge is not None and seam_edge.vetoed:
+                if (
+                    seam_edge is not None
+                    and seam_edge.vetoed
+                    and not seam_edge.page_boundary
+                ):
                     vetoed_internal = True
                     break
             if (cell_row + 1, cell_col) in cells_set:
                 seam_edge = h_edges.get((cell_row, cell_col))
-                if seam_edge is not None and seam_edge.vetoed:
+                if (
+                    seam_edge is not None
+                    and seam_edge.vetoed
+                    and not seam_edge.page_boundary
+                ):
                     vetoed_internal = True
                     break
         if vetoed_internal:
