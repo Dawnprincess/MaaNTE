@@ -30,7 +30,13 @@ from .....Common.utils import get_image, load_params
 from utils.logger import logger
 from utils.maafocus import PrintT
 
-from ....core.contracts import SCHEMA_VERSION, Meta, Observation
+from ....core.contracts import (
+    DecisionContext,
+    Meta,
+    Observation,
+    SCHEMA_VERSION,
+    WarehouseState,
+)
 from ....core.decide import (
     FALLBACK_AMOUNT,
     REASON_ERROR,
@@ -43,7 +49,11 @@ from ....core.policy import (
     is_known_reason,
     message_for,
 )
-from ....core.session import append_observation, write_meta
+from ....core.session import (
+    append_observation,
+    append_warehouse_state,
+    write_meta,
+)
 from .. import state
 from ..capture import recorder, timing
 from ..capture.scrollbar import capture_live_pages
@@ -52,7 +62,8 @@ from ..layout import (
     WAREHOUSE_SCROLLBAR_TRACK,
     WAREHOUSE_THUMB_TOP,
 )
-from ..perceive import perceive
+from ..perceive.observation import perceive
+from ..perceive.warehouse.round import RoundPerception, perceive_round
 from ..state import PendingBid
 
 # 等本轮信息到位：情报卡片列连续静止多久才认为披露动画播完
@@ -135,28 +146,119 @@ class ObserveRound(CustomAction):
             if frame is None:
                 logger.error("❌ 截图失败，本轮无法采集与感知")
 
-        # ---- 3. 感知 ----
+        # ---- 3. 感知：仓库块（三页合并/判定）----
+        # 单轮块检测是证据；跨轮融合在下一步。失败只让本轮没有新证据。
+        perception: RoundPerception | None = None
+        if any(page is not None for page in pages):
+            try:
+                perception = perceive_round(pages)
+                stats = perception.detection.stats
+                logger.info(
+                    "👁️ 仓库感知: blocks=%d states=%s flags=%s offsets=%s",
+                    stats.get("block_count", 0),
+                    stats.get("state_counts", {}),
+                    stats.get("flag_counts", {}),
+                    "/".join(f"{offset:.2f}" for offset in perception.offsets),
+                )
+            except Exception as exc:  # noqa: BLE001 - 感知失败不得中断出价
+                logger.warning("⚠️ 仓库块感知失败，本轮无新证据: %s", exc)
+
+        # ---- 4. 感知：界面字段 ----
         # 截图成功就感知，否则用一个空观测
         observation = perceive(context, frame) if frame is not None else Observation()
 
-        # 新一局的第一回合：清掉上一局的 last_bid 与采集会话。
+        # 新一局的第一回合：清掉上一局的 last_bid、仓库 tracker 与采集会话。
         # 上一局的结算采集发生在此前，已经写入旧 session；这里只重置指针。
         if observation.round == 1 and recorder.session_dir() is not None:
             logger.info("🆕 新一局开始，重置会话状态与采集会话")
             state.reset()
             recorder.reset()
 
+        # ---- 5. 跨轮融合：原始块 -> WarehouseState ----
+        # tracker 是会话级的：confirmed 形状不会被后续轮次拆/合；
+        # 感知失败时沿用上一轮状态，策略不会突然失去仓库输入。
+        warehouse_state: WarehouseState | None = state.warehouse_state()
+        warehouse_updated = False
+        if perception is not None:
+            try:
+                warehouse_state = state.update_warehouse(
+                    perception, observation.round
+                )
+                warehouse_updated = True
+            except Exception as exc:  # noqa: BLE001 - 跟踪失败不得中断出价
+                logger.warning("⚠️ 仓库跟踪失败，沿用上一轮状态: %s", exc)
+        if warehouse_state is not None:
+            confirmed = sum(
+                1 for item in warehouse_state.items if item.confirmed
+            )
+            logger.info(
+                "🧭 仓库跟踪: items=%d (confirmed=%d, tentative=%d) "
+                "hints=%d events=%d unresolved=%d",
+                len(warehouse_state.items),
+                confirmed,
+                len(warehouse_state.items) - confirmed,
+                len(warehouse_state.quality_hints),
+                len(warehouse_state.events),
+                len(warehouse_state.unresolved),
+            )
+
         observation.last_bid = state.last_bid()
 
-        # ---- 4. 决策：与回放共用同一个运行器，兜底路径也一致 ----
-        decision = run_decide(observation, requested, strategy_param)
+        # ---- 6. 决策：与回放共用同一个运行器，兜底路径也一致 ----
+        # 仓库状态通过 DecisionContext 交给策略；当前策略只读 observation，
+        # Phase 1 的估值器再消费 warehouse。
+        decision = run_decide(
+            DecisionContext(observation=observation, warehouse=warehouse_state),
+            requested,
+            strategy_param,
+        )
         observation.decision = decision.amount
 
-        # ---- 5. 落盘：三页仓库帧 + 观测 + 决定，供事后复盘与回放 ----
-        self._record(pages, observation, decision, strategy_name, strategy_param)
+        # ---- 7. 落盘：三页仓库帧 + 观测 + 决定，供事后复盘与回放 ----
+        warehouse_summary = None
+        if perception is not None or warehouse_state is not None:
+            warehouse_summary = {}
+            if perception is not None:
+                stats = perception.detection.stats
+                warehouse_summary.update(
+                    {
+                        "offsets": [
+                            round(offset, 3) for offset in perception.offsets
+                        ],
+                        "block_count": stats.get("block_count", 0),
+                        "state_counts": dict(stats.get("state_counts") or {}),
+                        "flag_counts": dict(stats.get("flag_counts") or {}),
+                        "unknown_cells": stats.get("unknown_cells"),
+                    }
+                )
+            if warehouse_state is not None:
+                confirmed = sum(
+                    1 for item in warehouse_state.items if item.confirmed
+                )
+                warehouse_summary.update(
+                    {
+                        "state_round": warehouse_state.round,
+                        "confirmed_items": confirmed,
+                        "tentative_items": len(warehouse_state.items) - confirmed,
+                        "pending_hints": len(warehouse_state.quality_hints),
+                        "fusion_events": len(warehouse_state.events),
+                        "unresolved": len(warehouse_state.unresolved),
+                        "tracking_version": warehouse_state.tracking_version,
+                    }
+                )
+        self._record(
+            pages,
+            observation,
+            decision,
+            strategy_name,
+            strategy_param,
+            warehouse_summary,
+        )
         append_observation(recorder.session_dir(), observation)
+        if warehouse_updated and warehouse_state is not None:
+            append_warehouse_state(recorder.session_dir(), warehouse_state)
 
-        # ---- 6. 交给输入步骤，并把兜底分支讲给用户听 ----
+        # ---- 8. 交给输入步骤，并把兜底分支讲给用户听 ----
         state.set_pending(PendingBid(decision.amount, strategy_name, decision.reason))
         self._announce(context, decision, strategy_name)
 
@@ -171,7 +273,14 @@ class ObserveRound(CustomAction):
     # ---------- 各步骤 ----------
 
     @staticmethod
-    def _record(frames, observation, decision, strategy_name, strategy_param) -> None:
+    def _record(
+        frames,
+        observation,
+        decision,
+        strategy_name,
+        strategy_param,
+        warehouse_summary=None,
+    ) -> None:
         """采集三页原始帧；首轮同时写 session.json（由 core.session 负责格式）。"""
         frames = list(frames or [])
         first = next((frame for frame in frames if frame is not None), None)
@@ -200,17 +309,17 @@ class ObserveRound(CustomAction):
         # 追加一条采集事件；三页帧按顶/中/底顺序存为同一事件的 frames 列表
         round_no = observation.round
         tag = f"r{round_no}_warehouse" if round_no else "r_unknown_warehouse"
-        recorder.record(
-            tag,
-            frames,
-            {
-                "round": round_no,
-                "observation": observation.to_dict(),
-                "strategy": strategy_name,
-                "amount": decision.amount,
-                "reason": decision.reason,
-            },
-        )
+        extra = {
+            "round": round_no,
+            "observation": observation.to_dict(),
+            "strategy": strategy_name,
+            "amount": decision.amount,
+            "reason": decision.reason,
+        }
+        if warehouse_summary is not None:
+            # 只存摘要；完整块状态由 0b1b3 的 warehouse.jsonl 承载
+            extra["warehouse_summary"] = warehouse_summary
+        recorder.record(tag, frames, extra)
 
     @staticmethod
     def _announce(context: Context, decision: BidDecision, strategy_name: str) -> None:
