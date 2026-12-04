@@ -35,7 +35,9 @@ from .SyncCharacterAbilityCityAbility import *
 from .DatasetCollection.autonomous_driving_dataset_recorder import *
 from .BagelSpam import *
 from .auto_volleyball import *
-from .BidKing.place_bid import PlaceBid
+from .BidKing.sources.live.actions.place_bid import PlaceBid
+from .BidKing.sources.live.actions.observe import ObserveRound
+from .BidKing.sources.live.actions.reset import BidKingReset
 from .auto_volleyball_weekly import *
 from .auto_volleyball_play import *
 from .lucky_star_round import *
@@ -93,6 +95,8 @@ __all__ = [
     "VolleyballPlay",
     "VolleyballAdvanceDifficulty",
     "PlaceBid",
+    "ObserveRound",
+    "BidKingReset",
     "VolleyballWeeklyReset",
     "VolleyballWeeklySelectTeammates",
     "VolleyballWeeklyClickButton",
