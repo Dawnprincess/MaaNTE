@@ -12,11 +12,14 @@
 不会加载 MaaFramework。
 
 加 `--blocks` 时对局内仓库做块级分割/分类，额外写入
-`preview/r{n}_blocks.png` 和 `preview/r{n}_blocks.json`；结算画面不做块分类
-（结算渲染不同，留 0b1c）。加 `--state` 时按 r1..rn 顺序跑跨轮融合，
-覆盖写 `warehouse.jsonl` 并输出 `preview/r{n}_state.png`；同时刷新
-`preview/r{n}_blocks.png/.json`，保证 raw blocks 与 state 来自同一次检测。
-结算帧不进入状态。
+`preview/r{n}_blocks.png` 和 `preview/r{n}_blocks.json`；结算画面不做 0b1b2
+块分类。加 `--state` 时按 r1..rn 顺序跑跨轮融合，覆盖写 `warehouse.jsonl`
+并输出 `preview/r{n}_state.png`；同时刷新 `preview/r{n}_blocks.png/.json`，
+保证 raw blocks 与 state 来自同一次检测。结算帧不进入状态。
+
+加 `--settlement` 时对结算三页做 0b1c1 整卡分割/图标抠图，输出
+`preview/settlement_cards.png/json`、整卡/图标 contact sheet 和
+`preview/settlement_cards/cXX_{card,icon}.png`（图标 PNG 带 alpha）。
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ if str(BIDKING_DIR) not in sys.path:
 
 from sources.live.perceive.warehouse.session import (  # noqa: E402
     generate_session_previews,
+    generate_settlement_cards,
     generate_warehouse_states,
 )
 
@@ -59,6 +63,7 @@ def perceive_session(
     blocks: bool = False,
     debug_edges: bool = False,
     state: bool = False,
+    settlement: bool = False,
 ) -> int:
     if not session_dir.is_dir():
         print(f"会话目录不存在: {session_dir}")
@@ -68,6 +73,8 @@ def perceive_session(
     # 混在一起做对照。
     if state:
         blocks = True
+    if settlement:
+        include_settlement = True
 
     results = generate_session_previews(
         session_dir,
@@ -87,7 +94,15 @@ def perceive_session(
             page_offsets=page_offsets,
             write=True,
         )
-    if not results and not tracked:
+    settlement_result = None
+    if settlement:
+        settlement_result = generate_settlement_cards(
+            session_dir,
+            preview_dir=preview_dir,
+            scale=scale,
+            page_offsets=page_offsets,
+        )
+    if not results and not tracked and settlement_result is None:
         print("没有可处理的 warehouse/settlement 事件（0b1a 采集缺失？）")
         return 1
 
@@ -131,6 +146,24 @@ def perceive_session(
     if tracked:
         print(f"仓库状态已写入: {session_dir / 'warehouse.jsonl'}")
 
+    if settlement_result is not None:
+        if settlement_result.error:
+            print(f"settlement: 失败 {settlement_result.error}")
+        else:
+            stats = settlement_result.stats
+            print(
+                f"settlement: cards={settlement_result.cards} "
+                f"cells={stats.get('cells')} "
+                f"qualities={stats.get('quality_counts')} "
+                f"unresolved={settlement_result.unresolved} "
+                f"icons={stats.get('icon_modes')} "
+                f"-> {settlement_result.preview_path}"
+            )
+            if settlement_result.contact_path:
+                print(f"  card contact: {settlement_result.contact_path}")
+            if settlement_result.icons_contact_path:
+                print(f"  icon contact: {settlement_result.icons_contact_path}")
+
     print(
         f"\n完成: {len(results)} 个预览事件，{len(tracked)} 个跟踪回合，"
         f"预览目录: {preview_dir}"
@@ -171,6 +204,12 @@ def main(argv: list[str] | None = None) -> int:
         "（隐含 --blocks，保证 raw blocks 与 state 同源同版本）",
     )
     parser.add_argument(
+        "--settlement",
+        action="store_true",
+        help="0b1c1：结算整卡分割/图标抠图，输出 preview/settlement_cards.*"
+        "（隐含 --include-settlement）",
+    )
+    parser.add_argument(
         "--preview-only",
         action="store_true",
         help="兼容旧参数；默认仍生成三页合并预览",
@@ -192,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         blocks=args.blocks or args.debug_edges or args.state,
         debug_edges=args.debug_edges,
         state=args.state,
+        settlement=args.settlement,
     )
 
 

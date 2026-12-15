@@ -27,6 +27,7 @@ from ..layout import (
 )
 from ..perceive.warehouse.session import (
     generate_session_previews,
+    generate_settlement_cards,
     generate_warehouse_states,
 )
 
@@ -110,6 +111,23 @@ class CaptureSettlement(CustomAction):
             len(tracked),
             time.time() - started,
         )
+
+        # 0b1c1：结算整卡分割与图标抠图。只是 QA/真值材料，失败不影响退出。
+        started_cards = time.time()
+        settlement = generate_settlement_cards(session_dir)
+        if settlement is not None and not settlement.error:
+            logger.info(
+                "🃏 结算卡片已识别 %d 张（unresolved %d，%.1fs）: %s",
+                settlement.cards,
+                settlement.unresolved,
+                time.time() - started_cards,
+                settlement.preview_path,
+            )
+        else:
+            logger.warning(
+                "⚠️ 结算卡片识别未完成: %s",
+                settlement.error if settlement is not None else "缺少结算帧",
+            )
 
 
 __all__ = ["CaptureSettlement"]

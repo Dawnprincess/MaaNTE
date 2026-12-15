@@ -31,6 +31,7 @@ except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
     )
 
 from .blocks import PAGE_BOUNDARY_ROWS, BlockDetection
+from .settlement import SettlementDetection
 
 
 def render_preview(
@@ -355,6 +356,165 @@ def render_state_preview(
     return out
 
 
+def render_settlement_preview(
+    canvas: np.ndarray,
+    detection: SettlementDetection,
+    zoom: int = 2,
+) -> np.ndarray:
+    """在结算合并画布上画整卡 bbox、图标 bbox 和 unresolved 候选。
+
+    与局内块预览不同：结算卡片本身带品质描边，这里只画 QA 框架；
+    2× 放大是为了标签可读，不参与识别。
+    """
+    out = canvas.copy()
+    height, width = out.shape[:2]
+    cell_w = width / COLS
+    cell_h = height / ROWS
+
+    for col in range(COLS + 1):
+        x = min(width - 1, round(col * cell_w))
+        cv2.line(out, (x, 0), (x, height - 1), (32, 48, 32), 1)
+    for row in range(ROWS + 1):
+        y = min(height - 1, round(row * cell_h))
+        cv2.line(out, (0, y), (width - 1, y), (32, 48, 32), 1)
+    for row in PAGE_BOUNDARY_ROWS:
+        y = min(height - 1, round(row * cell_h))
+        cv2.line(out, (0, y), (width - 1, y), (200, 200, 0), 1)
+
+    def draw_label(text: str, x: int, y: int, color) -> None:
+        cv2.putText(
+            out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 0, 0), 2, cv2.LINE_AA
+        )
+        cv2.putText(
+            out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.34, color, 1, cv2.LINE_AA
+        )
+
+    for card in detection.cards:
+        r0, c0, r1, c1 = card.bbox
+        x0 = round(c0 * cell_w)
+        y0 = round(r0 * cell_h)
+        x1 = round((c1 + 1) * cell_w) - 1
+        y1 = round((r1 + 1) * cell_h) - 1
+        if card.unresolved:
+            color = (255, 0, 255)
+        elif "edge_clipped" in card.flags:
+            color = (0, 200, 255)
+        else:
+            color = (0, 255, 0)
+        cv2.rectangle(out, (x0, y0), (x1, y1), color, 2)
+
+        icon = card.icon
+        if icon is not None and icon.mode == "cutout" and icon.bbox:
+            ix, iy, iw, ih = icon.bbox
+            cv2.rectangle(
+                out,
+                (x0 + ix, y0 + iy),
+                (x0 + ix + iw - 1, y0 + iy + ih - 1),
+                (255, 180, 0),
+                1,
+            )
+        quality = _QUALITY_ABBR.get(card.quality, card.quality or "-")
+        flags = ",".join(card.flags)
+        label = f"{card.card_id} {quality} {card.shape[0]}x{card.shape[1]} {card.score:.2f}"
+        if flags:
+            label += f" {flags}"
+        draw_label(label, x0 + 2, min(height - 4, max(11, y0 + 11)), color)
+
+    for entry in detection.unresolved:
+        if entry.get("kind") != "candidate":
+            continue
+        bbox = entry.get("bbox")
+        if not bbox:
+            continue
+        r0, c0, r1, c1 = [int(value) for value in bbox]
+        x0 = round(c0 * cell_w)
+        y0 = round(r0 * cell_h)
+        x1 = round((c1 + 1) * cell_w) - 1
+        y1 = round((r1 + 1) * cell_h) - 1
+        cv2.rectangle(out, (x0, y0), (x1, y1), (255, 0, 180), 1)
+        label = f"drop:{entry.get('reason', '-')}"
+        draw_label(label, x0 + 2, min(height - 4, max(11, y1 - 3)), (255, 0, 180))
+
+    if zoom > 1:
+        out = cv2.resize(
+            out,
+            (out.shape[1] * zoom, out.shape[0] * zoom),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    return out
+
+
+def render_tile_sheet(
+    title: str,
+    tiles: Sequence[tuple[np.ndarray | None, str]],
+    columns: int = 7,
+    box: int = 140,
+    background: tuple[int, int, int] = (45, 45, 45),
+) -> np.ndarray:
+    """把若干图块排成 contact sheet；BGRA 图块按 alpha 合成到中性背景。"""
+    label_height = 20
+    tile_height = box + label_height
+    rows = max(1, (len(tiles) + columns - 1) // columns)
+    sheet = np.full(
+        (rows * tile_height + 28, max(1, columns) * box + 8, 3),
+        (18, 18, 18),
+        dtype=np.uint8,
+    )
+    cv2.putText(
+        sheet,
+        title,
+        (6, 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    for index, (image, label) in enumerate(tiles):
+        row, col = divmod(index, columns)
+        y = 28 + row * tile_height
+        x = col * box + 4
+        tile = np.full((box, box, 3), background, dtype=np.uint8)
+        if image is not None and image.size:
+            if image.ndim == 3 and image.shape[2] == 4:
+                bgr = image[:, :, :3].astype(np.float32)
+                alpha = image[:, :, 3].astype(np.float32) / 255.0
+                height, width = bgr.shape[:2]
+                scale = min(box / max(1, width), box / max(1, height))
+                nw = max(1, round(width * scale))
+                nh = max(1, round(height * scale))
+                bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+                alpha = cv2.resize(alpha, (nw, nh), interpolation=cv2.INTER_AREA)[
+                    :, :, None
+                ]
+                ox, oy = (box - nw) // 2, (box - nh) // 2
+                blended = bgr * alpha + tile[oy : oy + nh, ox : ox + nw] * (1 - alpha)
+                tile[oy : oy + nh, ox : ox + nw] = blended.astype(np.uint8)
+            else:
+                height, width = image.shape[:2]
+                scale = min(box / max(1, width), box / max(1, height))
+                resized = cv2.resize(
+                    image,
+                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                oy = (box - resized.shape[0]) // 2
+                ox = (box - resized.shape[1]) // 2
+                tile[oy : oy + resized.shape[0], ox : ox + resized.shape[1]] = resized
+        sheet[y : y + box, x : x + box] = tile
+        cv2.putText(
+            sheet,
+            label,
+            (x + 2, y + box + 14),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            (210, 210, 210),
+            1,
+            cv2.LINE_AA,
+        )
+    return sheet
+
+
 def save_preview(path: Path | str, image: np.ndarray) -> bool:
     """保存预览 PNG；失败返回 False。"""
     try:
@@ -369,5 +529,7 @@ __all__ = [
     "render_preview",
     "render_blocks_preview",
     "render_state_preview",
+    "render_settlement_preview",
+    "render_tile_sheet",
     "save_preview",
 ]

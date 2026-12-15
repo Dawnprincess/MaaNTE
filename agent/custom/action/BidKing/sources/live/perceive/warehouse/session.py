@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Optional, Sequence
 
 import cv2
+import numpy as np
 
 try:  # 实机：custom.action.BidKing.sources.live.perceive.warehouse
     from .....core.contracts import WarehouseState
@@ -53,10 +54,13 @@ from .frames import (
 from .preview import (
     render_blocks_preview,
     render_preview,
+    render_settlement_preview,
     render_state_preview,
+    render_tile_sheet,
     save_preview,
 )
 from .round import RoundPerception, perceive_round
+from .settlement import card_crop, detect_settlement_cards
 from .tracking import WarehouseTracker
 
 _ROUND_RE = re.compile(r"r(\d+)_warehouse")
@@ -84,6 +88,23 @@ class TrackedRound:
     state: WarehouseState
     perception: RoundPerception
     preview_path: Optional[Path] = None
+
+
+@dataclass
+class SettlementResult:
+    """结算卡片识别的落盘结果（0b1c1）。"""
+
+    session: str
+    cards: int = 0
+    unresolved: int = 0
+    offsets: list[float] = dc_field(default_factory=list)
+    preview_path: Optional[Path] = None
+    json_path: Optional[Path] = None
+    contact_path: Optional[Path] = None
+    icons_contact_path: Optional[Path] = None
+    cards_dir: Optional[Path] = None
+    stats: dict = dc_field(default_factory=dict)
+    error: str = ""
 
 
 def _round_of(event: dict) -> Optional[int]:
@@ -326,10 +347,175 @@ def generate_session_previews(
     return results
 
 
+def _settlement_event(session_dir: Path) -> Optional[dict]:
+    events = [
+        event
+        for event in load_events(session_dir)
+        if str(event.get("tag", "")) == "settlement"
+    ]
+    return events[-1] if events else None
+
+
+def _icon_png(icon) -> Optional[np.ndarray]:
+    if icon is None or icon.image is None or icon.image.size == 0:
+        return None
+    image = icon.image
+    if image.ndim != 3:
+        return None
+    bgra = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
+    if icon.alpha is not None and icon.alpha.size:
+        alpha = icon.alpha
+        if alpha.shape[:2] != bgra.shape[:2]:
+            alpha = cv2.resize(
+                alpha,
+                (bgra.shape[1], bgra.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        bgra[:, :, 3] = alpha
+    else:
+        bgra[:, :, 3] = 255
+    return bgra
+
+
+def generate_settlement_cards(
+    session_dir: Path | str,
+    preview_dir: Path | str | None = None,
+    scale: float = 1.0,
+    page_offsets: Sequence[float] | None = None,
+) -> Optional[SettlementResult]:
+    """结算三页 -> 整卡分割 -> preview/settlement_cards.* 与逐卡 crop。
+
+    输出（`preview_dir` 默认 `<session>/preview`）：
+
+        settlement_cards.png           QA 叠加图（2× 渲染后再按 scale 缩放）
+        settlement_cards.json          卡片、图标、unresolved、统计
+        settlement_cards_contact.png   整卡 contact sheet
+        settlement_icons_contact.png   图标 contact sheet（alpha 合成）
+        settlement_cards/cXX_card.png  整卡 crop
+        settlement_cards/cXX_icon.png  图标 crop（BGRA，alpha 在 A 通道）
+
+    失败不抛异常，返回带 ``error`` 的结果；没有 settlement 事件时返回 None。
+    """
+    session_dir = Path(session_dir)
+    if not session_dir.is_dir():
+        return None
+    event = _settlement_event(session_dir)
+    if event is None:
+        return None
+
+    result = SettlementResult(session=session_dir.name)
+    try:
+        pages = load_page_frames(session_dir, event)
+        if page_offsets is not None:
+            offsets = [float(value) for value in page_offsets]
+        else:
+            offsets = detect_page_offsets(
+                pages,
+                SETTLEMENT_VIEW,
+                SETTLEMENT_SCROLLBAR_TRACK,
+                SETTLEMENT_THUMB_TOP[3],
+            )
+        canvas = build_canvas(pages, view=SETTLEMENT_VIEW, page_offsets=offsets)
+        detection = detect_settlement_cards(canvas)
+    except Exception as exc:  # noqa: BLE001 - 定盘/CLI 不应因识别失败中断
+        result.error = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result.cards = len(detection.cards)
+    result.unresolved = len(detection.unresolved)
+    result.offsets = offsets
+    result.stats = detection.stats
+
+    preview_dir = (
+        Path(preview_dir) if preview_dir is not None else session_dir / "preview"
+    )
+    try:
+        preview_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        result.error = f"preview dir: {exc}"
+        return result
+
+    overlay = _resize(render_settlement_preview(canvas, detection), scale)
+    preview_path = preview_dir / "settlement_cards.png"
+    if save_preview(preview_path, overlay):
+        result.preview_path = preview_path
+
+    cards_dir = preview_dir / "settlement_cards"
+    result.cards_dir = cards_dir
+    card_tiles: list[tuple[Optional[np.ndarray], str]] = []
+    icon_tiles: list[tuple[Optional[np.ndarray], str]] = []
+    card_paths: dict[str, str] = {}
+    icon_paths: dict[str, str] = {}
+    for card in detection.cards:
+        card_img = card_crop(canvas, card)
+        card_path = cards_dir / f"{card.card_id}_card.png"
+        if save_preview(card_path, card_img):
+            card_paths[card.card_id] = card_path
+        card_tiles.append(
+            (
+                card_img,
+                f"{card.card_id} {card.quality} {card.shape[0]}x{card.shape[1]}",
+            )
+        )
+
+        icon = card.icon
+        icon_png = _icon_png(icon)
+        icon_path = cards_dir / f"{card.card_id}_icon.png"
+        if icon_png is not None and save_preview(icon_path, icon_png):
+            icon_paths[card.card_id] = icon_path
+            icon_tiles.append((icon_png, f"{card.card_id} icon {icon.mode}"))
+        else:
+            icon_tiles.append((card_img, f"{card.card_id} icon none"))
+
+    payload = detection.to_dict()
+    payload.update(
+        {
+            "session": session_dir.name,
+            "frames": event.get("frames") or [],
+            "offsets": [round(float(value), 3) for value in offsets],
+        }
+    )
+    for card_dict in payload.get("cards", []):
+        card_id = card_dict.get("id", "")
+        card_path = card_paths.get(card_id)
+        if card_path is not None:
+            card_dict["card_path"] = card_path.relative_to(preview_dir).as_posix()
+        icon_path = icon_paths.get(card_id)
+        if icon_path is not None:
+            card_dict.setdefault("icon", {})["icon_path"] = icon_path.relative_to(
+                preview_dir
+            ).as_posix()
+    json_path = preview_dir / "settlement_cards.json"
+    try:
+        json_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        result.json_path = json_path
+    except OSError as exc:
+        result.error = f"json: {exc}"
+
+    cards_contact = preview_dir / "settlement_cards_contact.png"
+    if save_preview(
+        cards_contact,
+        render_tile_sheet(f"{session_dir.name} cards ({len(card_tiles)})", card_tiles),
+    ):
+        result.contact_path = cards_contact
+    icons_contact = preview_dir / "settlement_icons_contact.png"
+    if save_preview(
+        icons_contact,
+        render_tile_sheet(f"{session_dir.name} icons ({len(icon_tiles)})", icon_tiles),
+    ):
+        result.icons_contact_path = icons_contact
+
+    return result
+
+
 __all__ = [
     "PreviewResult",
     "TrackedRound",
+    "SettlementResult",
     "generate_session_previews",
+    "generate_settlement_cards",
     "iter_tracked_rounds",
     "track_session",
     "generate_warehouse_states",
