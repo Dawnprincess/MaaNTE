@@ -20,6 +20,9 @@
 加 `--settlement` 时对结算三页做 0b1c1 整卡分割/图标抠图，输出
 `preview/settlement_cards.png/json`、整卡/图标 contact sheet 和
 `preview/settlement_cards/cXX_{card,icon}.png`（图标 PNG 带 alpha）。
+0b1c2 起同一命令还会用 `data/items_icons.npz` 做图标匹配，在
+`settlement_cards.json` 每张卡下写入 `match`（物品名/价格/置信度/候选），
+顶层写入 `item_match` 汇总；低置信保持 `unresolved`，不猜测。
 """
 
 from __future__ import annotations
@@ -151,12 +154,21 @@ def perceive_session(
             print(f"settlement: 失败 {settlement_result.error}")
         else:
             stats = settlement_result.stats
+            match_summary = settlement_result.match_summary or {}
+            match_error = match_summary.get("error")
+            match_text = (
+                f"match={settlement_result.item_matched}/{settlement_result.cards} "
+                f"match_unresolved={settlement_result.item_unresolved}"
+            )
+            if match_error:
+                match_text = f"match_error={match_error}"
             print(
                 f"settlement: cards={settlement_result.cards} "
                 f"cells={stats.get('cells')} "
                 f"qualities={stats.get('quality_counts')} "
                 f"unresolved={settlement_result.unresolved} "
                 f"icons={stats.get('icon_modes')} "
+                f"{match_text} "
                 f"-> {settlement_result.preview_path}"
             )
             if settlement_result.contact_path:

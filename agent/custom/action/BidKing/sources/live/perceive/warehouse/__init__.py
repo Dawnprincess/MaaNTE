@@ -23,6 +23,14 @@ from .frames import (
     load_page_frames,
 )
 from .palette import PALETTE_VERSION, classify_bgr
+from .item_match import (
+    ITEM_MATCH_VERSION,
+    ItemMatch,
+    ItemMatcher,
+    MatchCandidate,
+    match_settlement_cards,
+    summarize_matches,
+)
 from .preview import (
     render_blocks_preview,
     render_preview,
@@ -57,6 +65,12 @@ __all__ = [
     "PERCEPTION_VERSION",
     "PALETTE_VERSION",
     "SETTLEMENT_PERCEPTION_VERSION",
+    "ITEM_MATCH_VERSION",
+    "ItemMatch",
+    "ItemMatcher",
+    "MatchCandidate",
+    "match_settlement_cards",
+    "summarize_matches",
     "Block",
     "BlockDetection",
     "EdgeScore",

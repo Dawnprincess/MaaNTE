@@ -21,14 +21,18 @@ QUALITIES = ("白", "绿", "蓝", "紫", "金", "红")
 
 @dataclass(frozen=True)
 class CatalogItem:
-    """物品大全中的一行。"""
+    """物品大全中的一行。
+
+    ``shape`` 统一为 (列数, 行数)，与 ``Block.shape`` / ``SettlementCard.shape``
+    一致；CSV「尺寸」的前一位是行数、后一位是列数（如 5×4 = 5 行 4 列）。
+    """
 
     name: str
-    shape: tuple[int, int]
+    shape: tuple[int, int]  # (列数, 行数)
     quality: str
     price: int
     type: str
-    image: str  # 「图片」列的数字 = 轮廓编号（55 = 5×5）
+    image: str  # 「图片」列的数字 = 轮廓编号（55 = 5 行 5 列）
 
     @property
     def area(self) -> int:
@@ -115,7 +119,8 @@ def _parse_row(row: dict) -> Optional[CatalogItem]:
     match = _SHAPE_RE.search(size)
     if not match:
         return None
-    shape = (int(match.group(1)), int(match.group(2)))
+    # CSV 尺寸 = 行×列；契约统一用 (列数, 行数)。
+    shape = (int(match.group(2)), int(match.group(1)))
     price_raw = (row.get("价格") or "").replace(",", "").replace("，", "").strip()
     try:
         price = int(float(price_raw))

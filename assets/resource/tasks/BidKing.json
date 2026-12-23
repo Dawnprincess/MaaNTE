@@ -15,6 +15,18 @@
             "group": [
                 "HethereauHobbies"
             ]
+        },
+        {
+            "name": "BidKingCodexUpdate",
+            "label": "$task_bid_king_codex_update_label",
+            "entry": "BidKingCodexUpdateEntrance",
+            "description": "$task_bid_king_codex_update_desc",
+            "controller": [
+                "Win32-Front"
+            ],
+            "group": [
+                "HethereauHobbies"
+            ]
         }
     ],
     "option": {

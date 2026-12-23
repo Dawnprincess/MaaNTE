@@ -117,8 +117,10 @@ class CaptureSettlement(CustomAction):
         settlement = generate_settlement_cards(session_dir)
         if settlement is not None and not settlement.error:
             logger.info(
-                "🃏 结算卡片已识别 %d 张（unresolved %d，%.1fs）: %s",
+                "🃏 结算卡片已识别 %d 张（匹配 %d / 未决 %d，分割 unresolved %d，%.1fs）: %s",
                 settlement.cards,
+                settlement.item_matched,
+                settlement.item_unresolved,
                 settlement.unresolved,
                 time.time() - started_cards,
                 settlement.preview_path,

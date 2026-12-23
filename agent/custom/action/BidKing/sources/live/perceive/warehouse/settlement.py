@@ -20,7 +20,8 @@
    边界可以是整行/整列，也可以只覆盖一段（部分线 / L 形合并），
    拆出的连通分量必须是矩形；非矩形/边界灰区显式记 ``unresolved``，不猜。
 4. 校验：面积、bbox 吸附、边缘填充覆盖、嵌套/重叠去重；最后按卡片填充/
-   描边色抠出图标，输出带 alpha 的图标。
+   描边色抠出图标，输出带 alpha 的图标（彩色卡按填充—描边渐变线段判背景；
+   白卡底色是低饱和灰，保留亮白/彩色图标，不能简单把低饱和都当背景）。
 
 本模块只依赖 cv2/numpy、``core.geometry`` 和同包纯感知模块；不读物品表、
 不做图标匹配、不写文件。会话读写/预览在 ``session.py``。
@@ -123,8 +124,6 @@ ICON_MIN_AREA_RATIO = 0.015
 ICON_MIN_PIXELS = 12
 ICON_FILL_TOL = 34
 ICON_COLOR_SAMPLE_TOL = 28
-ICON_WHITE_SAT_MAX = 30
-ICON_WHITE_VAL_MIN = 55
 ICON_CARD_FALLBACK_FLAGS = ("low_contrast",)
 
 
@@ -1231,21 +1230,28 @@ def _border_band_pixels(card_img: np.ndarray, pad0: int = 4, pad1: int = 12):
 def _estimate_icon_colors(card_img: np.ndarray, quality: str):
     """从卡片像素里估计实际填充/描边色；样本不足时回退全局原型。
 
-    填充色用外圈 band（4–12px）的量化众数：结算卡的填充常比全局原型
-    暗一档（渐变/阴影），只用“接近全局原型的像素”会估偏，导致图标周围
-    的卡底留下来。描边仍按全局描边色的近邻像素取中位数。
+    填充色优先取整张卡的量化众数：小卡片（如 2×1）外圈 band 会被图标
+    占满或混入描边，估出偏亮的填充色，导致中央较暗的卡底被当成前景
+    留在 alpha 里。整张卡的背景仍占多数，众数更接近真实卡底。描边仍按
+    全局描边色的近邻像素取中位数。
     """
     fill_ref = np.array(CARD_FILL_BGR[quality], dtype=np.int16)
     border_ref = np.array(CARD_BORDER_BGR[quality], dtype=np.int16)
     pixels = card_img.reshape(-1, 3).astype(np.int16)
 
     fill = fill_ref
+    candidates = []
+    if pixels.size >= 30:
+        candidates.append((pixels, 0.12))
     band = _border_band_pixels(card_img)
     if band is not None and len(band) >= 30:
-        mode, fraction = _mode_color(band)
-        # 众数离全局原型太远/占比太低时不可信，回退原型。
-        if fraction >= 0.15 and int(_color_distance(mode[None, :], fill_ref).max()) <= 80:
-            fill = mode
+        candidates.append((band, 0.15))
+    for source, min_fraction in candidates:
+        mode, fraction = _mode_color(source)
+        # 众数离全局原型太远/占比太低时不可信，继续回退。
+        if fraction >= min_fraction and int(_color_distance(mode[None, :], fill_ref).max()) <= 80:
+            fill = mode.astype(np.int16)
+            break
 
     border_pixels = pixels[_color_distance(pixels, border_ref) <= ICON_COLOR_SAMPLE_TOL]
     border = (
@@ -1257,16 +1263,32 @@ def _estimate_icon_colors(card_img: np.ndarray, quality: str):
 
 
 def _background_mask(card_img: np.ndarray, quality: str) -> np.ndarray:
-    """按卡片填充/描边色生成背景 mask（255 背景在布尔 mask 中为 True）。"""
+    """按卡片填充/描边色生成背景 mask（255 背景在布尔 mask 中为 True）。
+
+    彩色卡底色是「中心填充 → 外沿描边」的渐变，按到填充—描边线段的距离
+    判断背景，避免只认两个端点导致渐变中段漏成前景。白卡底色是低饱和
+    灰色（填充≈93、斜面≈130、描边≈174），亮白图标/彩色图标与深色描边
+    会被留在前景；不能再用“低饱和即背景”，否则白云/纸牌等白图标会被
+    整个吃掉。
+    """
     if quality == WHITE:
         hsv = cv2.cvtColor(card_img, cv2.COLOR_BGR2HSV)
-        return (hsv[:, :, 1] < ICON_WHITE_SAT_MAX) & (
-            hsv[:, :, 2] >= ICON_WHITE_VAL_MIN
-        )
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
+        return (sat < 38) & (val >= 75) & (val <= 195)
     fill, border = _estimate_icon_colors(card_img, quality)
-    distance = np.minimum(
-        _color_distance(card_img, fill), _color_distance(card_img, border)
-    )
+    pixels = card_img.astype(np.float32)
+    f = fill.astype(np.float32)
+    b = border.astype(np.float32)
+    vec = b - f
+    denom = float(np.dot(vec, vec))
+    if denom <= 1e-6:
+        projected = np.broadcast_to(f, pixels.shape)
+    else:
+        t = ((pixels - f) * vec).sum(axis=2, keepdims=True) / denom
+        t = np.clip(t, 0.0, 1.0)
+        projected = f + t * vec
+    distance = np.abs(pixels - projected).max(axis=2)
     return distance <= ICON_FILL_TOL
 
 

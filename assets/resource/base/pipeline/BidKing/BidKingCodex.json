@@ -1,0 +1,37 @@
+{
+    "BidKingCodexUpdateEntrance": {
+        "desc": "独立任务入口：仅扫描藏品图鉴并更新用户物品图标库，不进入对局",
+        "recognition": {
+            "type": "DirectHit"
+        },
+        "action": {
+            "type": "Custom",
+            "param": {
+                "custom_action": "codex_update",
+                "custom_action_param": {
+                    "enabled": true,
+                    "open_review": true
+                }
+            }
+        },
+        "rate_limit": 0,
+        "pre_delay": 0,
+        "post_delay": 0,
+        "timeout": -1,
+        "next": [
+            "BidKingCodexUpdateExit"
+        ]
+    },
+    "BidKingCodexUpdateExit": {
+        "desc": "图鉴更新任务结束",
+        "recognition": {
+            "type": "DirectHit"
+        },
+        "action": {
+            "type": "StopTask"
+        },
+        "rate_limit": 0,
+        "pre_delay": 0,
+        "post_delay": 0
+    }
+}

@@ -59,6 +59,7 @@ from .preview import (
     render_tile_sheet,
     save_preview,
 )
+from .item_match import get_default_matcher, summarize_matches
 from .round import RoundPerception, perceive_round
 from .settlement import card_crop, detect_settlement_cards
 from .tracking import WarehouseTracker
@@ -105,6 +106,9 @@ class SettlementResult:
     cards_dir: Optional[Path] = None
     stats: dict = dc_field(default_factory=dict)
     error: str = ""
+    item_matched: int = 0
+    item_unresolved: int = 0
+    match_summary: dict = dc_field(default_factory=dict)
 
 
 def _round_of(event: dict) -> Optional[int]:
@@ -388,13 +392,16 @@ def generate_settlement_cards(
     输出（`preview_dir` 默认 `<session>/preview`）：
 
         settlement_cards.png           QA 叠加图（2× 渲染后再按 scale 缩放）
-        settlement_cards.json          卡片、图标、unresolved、统计
+        settlement_cards.json          卡片、图标、unresolved、统计；
+                                       0b1c2 起每卡含 ``match``（名称/价格/
+                                       置信度/候选），顶层含 ``item_match`` 汇总
         settlement_cards_contact.png   整卡 contact sheet
         settlement_icons_contact.png   图标 contact sheet（alpha 合成）
         settlement_cards/cXX_card.png  整卡 crop
         settlement_cards/cXX_icon.png  图标 crop（BGRA，alpha 在 A 通道）
 
     失败不抛异常，返回带 ``error`` 的结果；没有 settlement 事件时返回 None。
+    图标匹配失败也不影响分割产物落盘。
     """
     session_dir = Path(session_dir)
     if not session_dir.is_dir():
@@ -485,6 +492,22 @@ def generate_settlement_cards(
             card_dict.setdefault("icon", {})["icon_path"] = icon_path.relative_to(
                 preview_dir
             ).as_posix()
+    # 0b1c2：图标匹配（失败不影响分割产物落盘）。
+    try:
+        matches = get_default_matcher().match_cards(detection.cards)
+        summary = summarize_matches(matches)
+        for card_dict, match in zip(payload.get("cards", []), matches):
+            card_dict["match"] = match.to_dict()
+        payload["item_match"] = summary
+        result.item_matched = summary["matched"]
+        result.item_unresolved = summary["unresolved"]
+        result.match_summary = summary
+    except Exception as exc:  # noqa: BLE001 - 匹配失败保留分割结果供复核
+        payload["item_match"] = {
+            "version": "",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
     json_path = preview_dir / "settlement_cards.json"
     try:
         json_path.write_text(
