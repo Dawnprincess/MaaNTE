@@ -61,7 +61,11 @@ from .preview import (
 )
 from .item_match import get_default_matcher, summarize_matches
 from .round import RoundPerception, perceive_round
-from .settlement import card_crop, detect_settlement_cards
+from .settlement import (
+    SETTLEMENT_PERCEPTION_VERSION,
+    card_crop,
+    detect_settlement_cards,
+)
 from .tracking import WarehouseTracker
 
 _ROUND_RE = re.compile(r"r(\d+)_warehouse")
@@ -109,6 +113,10 @@ class SettlementResult:
     item_matched: int = 0
     item_unresolved: int = 0
     match_summary: dict = dc_field(default_factory=dict)
+    # 0b1c3：整卡 dict（含 match，与 preview/settlement_cards.json 同形），
+    # 供实时 capture_settlement 在内存里组装 settlement.json，不读盘。
+    cards_payload: list[dict] = dc_field(default_factory=list)
+    perception_version: str = ""
 
 
 def _round_of(event: dict) -> Optional[int]:
@@ -432,6 +440,7 @@ def generate_settlement_cards(
     result.unresolved = len(detection.unresolved)
     result.offsets = offsets
     result.stats = detection.stats
+    result.perception_version = SETTLEMENT_PERCEPTION_VERSION
 
     preview_dir = (
         Path(preview_dir) if preview_dir is not None else session_dir / "preview"
@@ -508,6 +517,7 @@ def generate_settlement_cards(
             "error": f"{type(exc).__name__}: {exc}",
         }
 
+    result.cards_payload = list(payload.get("cards") or [])
     json_path = preview_dir / "settlement_cards.json"
     try:
         json_path.write_text(

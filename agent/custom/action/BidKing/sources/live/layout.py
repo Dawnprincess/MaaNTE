@@ -12,18 +12,32 @@
 本模块只保留顶栏、出价面板与稳定判定区域，并 re-export 仓库常量供既有 import 使用。
 """
 
-from ...core.geometry import (
-    SETTLEMENT_SCROLLBAR_TRACK,
-    SETTLEMENT_THUMB_BOTTOM,
-    SETTLEMENT_THUMB_MID,
-    SETTLEMENT_THUMB_TOP,
-    SETTLEMENT_VIEW,
-    WAREHOUSE_SCROLLBAR_TRACK,
-    WAREHOUSE_THUMB_BOTTOM,
-    WAREHOUSE_THUMB_MID,
-    WAREHOUSE_THUMB_TOP,
-    WAREHOUSE_VIEW,
-)
+try:  # 实机：custom.action.BidKing.sources.live.layout
+    from ...core.geometry import (
+        SETTLEMENT_SCROLLBAR_TRACK,
+        SETTLEMENT_THUMB_BOTTOM,
+        SETTLEMENT_THUMB_MID,
+        SETTLEMENT_THUMB_TOP,
+        SETTLEMENT_VIEW,
+        WAREHOUSE_SCROLLBAR_TRACK,
+        WAREHOUSE_THUMB_BOTTOM,
+        WAREHOUSE_THUMB_MID,
+        WAREHOUSE_THUMB_TOP,
+        WAREHOUSE_VIEW,
+    )
+except ImportError:  # 离线：BidKing/ 在 sys.path 上，顶层包导入
+    from core.geometry import (
+        SETTLEMENT_SCROLLBAR_TRACK,
+        SETTLEMENT_THUMB_BOTTOM,
+        SETTLEMENT_THUMB_MID,
+        SETTLEMENT_THUMB_TOP,
+        SETTLEMENT_VIEW,
+        WAREHOUSE_SCROLLBAR_TRACK,
+        WAREHOUSE_THUMB_BOTTOM,
+        WAREHOUSE_THUMB_MID,
+        WAREHOUSE_THUMB_TOP,
+        WAREHOUSE_VIEW,
+    )
 
 # ============ 顶栏 ============
 
@@ -70,6 +84,27 @@ DIGIT_BUTTONS = {
     "9": (494, 530, 88, 60),
     "0": (263, 615, 88, 60),
 }
+# ============ 结算信息区 ============
+
+# 头部区域：成交时显示获拍人昵称，流拍时显示大号「流拍」文字。
+# 左边界避开左侧头像（头像约 x 66–137）；纵向留足余量兼容流拍大字。
+SETTLEMENT_HEADER_ROI = (95, 175, 360, 105)
+
+# 「最终成交价」数值（不含标签）
+SETTLEMENT_PRICE_ROI = (70, 344, 225, 40)
+
+# 「实际价值」数值（不含标签）
+SETTLEMENT_VALUE_ROI = (318, 344, 225, 40)
+
+# 「收益」数值（不含标签）；正负另由文字红/绿色判定
+SETTLEMENT_PROFIT_ROI = (568, 344, 225, 40)
+
+# 「奖励金获取：1,705」整行（标签 + 数值）
+SETTLEMENT_REWARD_ROI = (535, 655, 290, 40)
+
+# 奖励金数值单列兜底 ROI（整行标签 OCR 失败时用）
+SETTLEMENT_REWARD_VALUE_ROI = (652, 658, 120, 32)
+
 # ============ 稳定判定 ============
 
 # 稳定判定区域：只框"信息披露卡片"这一列。

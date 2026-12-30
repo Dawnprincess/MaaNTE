@@ -343,9 +343,6 @@
         "pre_delay": 0,
         "post_delay": 0,
         "timeout": -1,
-        "on_error": [
-            "BidKingExit"
-        ],
         "next": [
             "BidKingExit"
         ]

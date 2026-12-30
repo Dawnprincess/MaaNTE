@@ -434,12 +434,21 @@ class Item:
 
 @dataclass
 class Settlement:
-    """结算真值（上帝视角，不进入对局观测）。"""
+    """结算真值（上帝视角，不进入对局观测）。
 
-    value: int
+    ``value`` 是界面「实际价值」（含场地加成），OCR 失败时允许为 None，
+    不伪造 0；``price`` 是「最终成交价」；``profit`` 是「收益」；
+    ``reward`` 是「奖励金获取」；``winner`` 是成交人昵称（流拍为 None）。
+    ``outcome`` 取值 ``deal`` | ``unsold`` | ``unknown``。
+    """
+
+    value: Optional[int] = None
     items: list[Item] = dc_field(default_factory=list)
-    outcome: str = "deal"  # deal | unsold
+    outcome: str = "deal"  # deal | unsold | unknown
     price: Optional[int] = None
+    winner: Optional[str] = None
+    profit: Optional[int] = None
+    reward: Optional[int] = None
     extra: dict[str, Any] = dc_field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -448,19 +457,34 @@ class Settlement:
             "items": [i.to_dict() for i in self.items],
             "outcome": self.outcome,
             "price": self.price,
+            "winner": self.winner,
+            "profit": self.profit,
+            "reward": self.reward,
         }
         payload.update(self.extra)
         return payload
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Settlement":
-        known = {"value", "items", "outcome", "price"}
+        known = {
+            "value",
+            "items",
+            "outcome",
+            "price",
+            "winner",
+            "profit",
+            "reward",
+        }
         extra = {k: v for k, v in raw.items() if k not in known}
+        winner = raw.get("winner")
         return cls(
-            value=int(raw.get("value", 0)),
+            value=_opt_int(raw.get("value")),
             items=[Item.from_dict(i) for i in raw.get("items") or []],
             outcome=str(raw.get("outcome", "deal")),
             price=_opt_int(raw.get("price")),
+            winner=str(winner) if winner not in (None, "") else None,
+            profit=_opt_int(raw.get("profit")),
+            reward=_opt_int(raw.get("reward")),
             extra=extra,
         )
 
